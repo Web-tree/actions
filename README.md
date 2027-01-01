@@ -51,7 +51,8 @@ job cannot hold a permission its caller did not grant.
 
 With `auto-merge: true`, each open release PR gets GitHub's auto-merge, so it merges once
 its required checks and reviews pass, and that merge makes the release. The repository
-must allow auto-merge.
+must allow auto-merge. The job fails if release-please opened or updated a release PR and
+auto-merge could not be turned on for it.
 
 Secrets of the `release` environment (input `environment`), one of:
 
@@ -80,6 +81,11 @@ steps:
     env:
       GH_TOKEN: ${{ steps.app.outputs.token }}
 ```
+
+## Tests
+
+`tests/auto-merge.sh` runs the workflow's auto-merge script, taken out of the YAML, against
+a stubbed `gh`. It needs bash and jq, and calls nothing.
 
 ## Versioning
 

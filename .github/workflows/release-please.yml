@@ -154,7 +154,8 @@ jobs:
       # GitHub's auto-merge, not a direct merge: it waits for the branch's required checks
       # and reviews, which an App that bypasses rulesets would otherwise skip. Every open
       # release PR, not only one this run touched: release-please reports nothing for a PR
-      # it left unchanged.
+      # it left unchanged. The PRs it does report are read by number, and one left without
+      # auto-merge fails the step. Tested by tests/auto-merge.sh.
       - name: Auto-merge release PRs
         if: inputs.auto-merge
         env:
@@ -164,30 +165,68 @@ jobs:
           REPO: ${{ github.repository }}
           BASE: ${{ inputs.target-branch || github.event.repository.default_branch }}
           METHOD: ${{ inputs.merge-method }}
+          PRS_CREATED: ${{ steps.rp.outputs.prs_created }}
+          # Numbers only: the whole output holds every changelog, too long for a variable.
+          RP_PRS: ${{ join(fromJSON(steps.rp.outputs.prs || '[]').*.number, ' ') }}
         run: |
           set -euo pipefail
           case "$METHOD" in MERGE|SQUASH|REBASE) ;; *) echo "::error::merge-method must be MERGE, SQUASH or REBASE, got '$METHOD'"; exit 1 ;; esac
-          prs=$(gh pr list --repo "$REPO" --state open --base "$BASE" --label 'autorelease: pending' \
-            --json id,number,headRefName,isCrossRepository,autoMergeRequest \
-            --jq '.[] | select((.headRefName | startswith("release-please--")) and (.isCrossRepository | not) and .autoMergeRequest == null) | "\(.number) \(.id)"')
-          while read -r pr id; do
-            [ -n "$pr" ] || continue
+
+          # Called with `||`, which turns `set -e` off inside: every failure returns explicitly.
+          auto_merge() {
+            local pr=$1 id=$2 out head checks
             # shellcheck disable=SC2016  # $id and $method are GraphQL variables
             if out=$(gh api graphql -f id="$id" -f method="$METHOD" -f query='
               mutation($id: ID!, $method: PullRequestMergeMethod!) {
                 enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method}) { clientMutationId }
               }' 2>&1); then
               echo "#$pr: auto-merge on"
-              continue
+              return 0
             fi
             echo "$out"
             # GitHub refuses auto-merge on a PR that can merge already: merge it now, once its
             # required checks have passed, pinned to the head they passed on.
-            grep -qE '(clean|unstable) status' <<< "$out" || exit 1
-            head=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid)
+            grep -qE '(clean|unstable) status' <<< "$out" || return 1
+            head=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid) || return 1
+            [ -n "$head" ] || return 1
             if ! checks=$(GH_TOKEN="$CHECKS_TOKEN" gh pr checks "$pr" --repo "$REPO" --required 2>&1); then
-              grep -q 'no required checks' <<< "$checks" || { echo "$checks"; exit 1; }
+              grep -q 'no required checks' <<< "$checks" || { echo "$checks"; return 1; }
             fi
-            gh pr merge "$pr" --repo "$REPO" "--$(tr '[:upper:]' '[:lower:]' <<< "$METHOD")" --match-head-commit "$head"
+            gh pr merge "$pr" --repo "$REPO" "--$(tr '[:upper:]' '[:lower:]' <<< "$METHOD")" --match-head-commit "$head" || return 1
             echo "#$pr: merged"
+          }
+
+          # One PR's failure must not keep the others from auto-merge: fail at the end.
+          failed=0
+          fail() { echo "::error::$1"; failed=1; }
+
+          if [ "$PRS_CREATED" = true ] && [ -z "$RP_PRS" ]; then
+            fail "release-please created or updated a release PR but did not say which"
+          fi
+          for pr in $RP_PRS; do
+            info=
+            for wait in 2 5 10 0; do
+              info=$(gh pr view "$pr" --repo "$REPO" --json id,state,baseRefName,headRefName,isCrossRepository,autoMergeRequest \
+                --jq '"\(.id) \(.state) \(.autoMergeRequest != null) \(.isCrossRepository) \(.baseRefName) \(.headRefName)"') && break
+              sleep "$wait"
+            done
+            read -r id state on fork target branch <<< "$info"
+            case "$state $on $fork $target $branch" in
+              "MERGED "*) echo "#$pr: already merged" ;;
+              "OPEN true false $BASE release-please--"*) echo "#$pr: auto-merge already on" ;;
+              "OPEN false false $BASE release-please--"*) auto_merge "$pr" "$id" || fail "#$pr: could not turn on auto-merge" ;;
+              *) fail "#$pr: release-please reported it, but it is not an open release PR into $BASE (${info:-not readable})" ;;
+            esac
+          done
+
+          # No --label here: with it gh asks GitHub's search index, which misses a label for
+          # some seconds after it is added.
+          prs=$(gh pr list --repo "$REPO" --state open --base "$BASE" --limit 1000 \
+            --json id,number,headRefName,isCrossRepository,autoMergeRequest,labels \
+            --jq '.[] | select((.headRefName | startswith("release-please--")) and (.isCrossRepository | not) and .autoMergeRequest == null and any(.labels[]; .name == "autorelease: pending")) | "\(.number) \(.id)"')
+          while read -r pr id; do
+            [ -n "$pr" ] || continue
+            case " $RP_PRS " in *" $pr "*) continue ;; esac
+            auto_merge "$pr" "$id" || fail "#$pr: could not turn on auto-merge"
           done <<< "$prs"
+          exit "$failed"
